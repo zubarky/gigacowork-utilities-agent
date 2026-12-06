@@ -42,8 +42,15 @@ def main() -> None:
     res_raw.close()
     res = read(Path(a.result), sheet)
 
-    et_head, et_rows = et[0], [r for r in et[1:] if any(r)]
-    res_head, res_rows = res[0], [r for r in res[1:] if any(r)]
+    # В листе эталона после строк данных идёт блок «ПОЯСНЕНИЕ К ОТДЕЛЬНЫМ СЛУЧАЯМ»:
+    # те же случаи, но без ожидаемого статуса и правила. Если брать все непустые
+    # строки, пояснения попадают в знаменатель и точность падает вдвое.
+    # Признак строки данных — целое число в колонке «Строка».
+    def is_case_row(r: list) -> bool:
+        return any(r) and isinstance(r[0], int)
+
+    et_head, et_rows = et[0], [r for r in et[1:] if is_case_row(r)]
+    res_head, res_rows = res[0], [r for r in res[1:] if is_case_row(r)]
 
     i_status = et_head.index("Ожидаемый статус")
     i_rule = et_head.index("Ожидаемое правило")

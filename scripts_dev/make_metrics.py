@@ -1,4 +1,4 @@
-"""Свежий замер метрики приёмки: три прогона, сверка с эталоном, форма, время.
+﻿"""Свежий замер метрики приёмки: три прогона, сверка с эталоном, форма, время.
 
 Зачем: 28.11 метрики считались скриптами, которые читали заранее сохранённые
 файлы. Здесь всё считается заново в одном месте и с одним временем, чтобы в
@@ -34,10 +34,14 @@ BT_COLUMNS = [
 
 def run_once(out: Path) -> float:
     t0 = time.perf_counter()
+    # Кодировку stdout не задаём жёстко: на русской Windows python пишет в
+    # cp866, на UTF-8-системе — в UTF-8. Жёсткое encoding="utf-8" роняло разбор
+    # с UnicodeDecodeError ещё до сверки. Ошибки декодирования заменяем, чтобы
+    # прогон не падал из-за одной нечитаемой буквы в сообщении.
     proc = subprocess.run(
         [sys.executable, str(CHECK), "--charges", str(CHARGES), "--norms", str(NORMS),
          "--shops", str(SHOPS), "--out", str(out), "--params", str(PARAMS)],
-        capture_output=True, text=True, encoding="utf-8",
+        capture_output=True, text=True, errors="replace",
     )
     dt = time.perf_counter() - t0
     if proc.returncode != 0:
@@ -45,11 +49,24 @@ def run_once(out: Path) -> float:
     return dt
 
 
-def read_sheet(path: Path, name: str):
+def read_sheet(path: Path, name: str, stop_at_blank: bool = False):
+    """Шапка и строки листа.
+
+    stop_at_blank=True обрывает чтение на первой пустой строке. Так читается
+    эталон: под таблицей в 30 строк идёт блок «ПОЯСНЕНИЕ К ОТДЕЛЬНЫМ СЛУЧАЯМ»,
+    где те же случаи повторены без статуса и без правила. Если читать его
+    вместе с таблицей, пояснения попадают в счёт и метрика падает до 46%.
+    """
     wb = openpyxl.load_workbook(path, data_only=True)
     ws = wb[name]
     rows = [list(r) for r in ws.iter_rows(values_only=True)]
-    return rows[0], rows[1:]
+    wb.close()
+    body = []
+    for r in rows[1:]:
+        if stop_at_blank and not any(r):
+            break
+        body.append(r)
+    return rows[0], body
 
 
 def form_check(path: Path):
@@ -69,7 +86,7 @@ def accuracy(path: Path):
     строка без ID магазина, и ключ схлопнется.
     """
     head_g, rows_g = read_sheet(path, "Журнал решений")
-    head_e, rows_e = read_sheet(ETALON, "etalon")
+    head_e, rows_e = read_sheet(ETALON, "etalon", stop_at_blank=True)
     names_g = [str(h).strip() for h in head_g]
     names_e = [str(h).strip() for h in head_e]
 

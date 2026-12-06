@@ -19,11 +19,23 @@
 from __future__ import annotations
 
 import argparse
+import calendar
 import json
 import re
+import sys
 from dataclasses import dataclass, field
+from datetime import date, datetime
 from pathlib import Path
 from typing import List, Optional, Tuple
+
+# На Windows консоль по умолчанию отдаёт cp1251, и любой, кто читает наш вывод
+# как UTF-8 (в том числе сборка релиза), падает на UnicodeDecodeError. Печатаем
+# всегда в UTF-8; на расчёт это не влияет.
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:  # noqa: BLE001
+    pass
 
 from openpyxl import Workbook, load_workbook
 
@@ -48,7 +60,9 @@ SYNONYMS = {
     "date_from": ["Начало периода", "начало", "date_from"],
     "date_to": ["Конец периода", "конец", "date_to"],
     "doc_number": ["Номер документа", "документ", "doc"],
-    "charge_type": ["Тип начисления", "тип", "charge_type"],
+    "charge_type": ["Тип начисления", "тип", "charge_type",
+                    "Тип начисления (основное, перерасчёт)",
+                    "Тип начисления (основное, перерасчет)"],
     "consumption": ["Потребление", "кВт·ч", "квтч", "consumption",
                     "Потребление (кВт·ч)", "Расход"],
     "unit": ["Единица измерения", "единица", "unit"],
@@ -67,7 +81,8 @@ SYNONYMS = {
     "shop_name": ["Название", "название", "shop_name"],
     "area": ["Площадь", "площадь", "area"],
     "schedule": ["Режим работы", "режим", "schedule"],
-    "state": ["Состояние", "состояние", "state"],
+    "state": ["Состояние", "состояние", "state",
+              "Состояние (работает, закрыт)"],
 }
 
 
@@ -78,6 +93,24 @@ def norm_text(value) -> str:
     s = str(value).strip().lower().replace("ё", "е")
     s = re.sub(r"\s+", " ", s)
     return s
+
+
+def get_col_letter(index: int) -> str:
+    """Номер колонки (0-based) -> буква столбца Excel: 0 -> A, 25 -> Z, 26 -> AA."""
+    n = int(index) + 1
+    letters = ""
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        letters = chr(65 + rem) + letters
+    return letters
+
+
+def get_sheet() -> str:
+    """Имя листа файла начислений (для адреса ячейки в причине)."""
+    return _CURRENT_SHEET[0] if _CURRENT_SHEET else "?"
+
+
+_CURRENT_SHEET: list[str] = []
 
 
 def find_columns(headers: list, needed: list[str]) -> dict[str, int]:
@@ -94,17 +127,28 @@ def find_columns(headers: list, needed: list[str]) -> dict[str, int]:
 
 
 def normalize_shop_id(value) -> str:
-    """Приведение ID магазина к одному виду: регистр, пробелы внутри и по краям,
-    ведущие нули, дефисы и точки.
+    """Приведение ID магазина к одному виду: регистр, пробелы и дефисы,
+    ведущие нули.
 
-    В разных файлах один магазин бывает записан как M001 и m001, «M 001»,
-    «0001» или «M-001» — тестовое задание прямо называет это ловушкой.
-    Пробелы и разделители удаляются, поэтому «m 001» и «M-001» дают «M001».
+    В разных файлах один магазин бывает записан как M001 и m001, «M 001»
+    или «M-001» — тестовое задание прямо называет это ловушкой. Пробел и
+    дефис считаются нормализуемыми знаками-разделителями и удаляются,
+    поэтому «m 001» и «M-001» дают «M001».
+
+    Точка нормализуемым знаком НЕ считается: оснований полагать её
+    разделителем в нумерации магазинов нет, а удаление значимого знака
+    склеило бы разные магазины. «M.001» остаётся «M.001» и, не найдясь
+    в справочнике, честно даёт причину «магазин не найден».
+
+    Ведущими нулями считается непрерывный ряд нулей в НАЧАЛЕ записи, до
+    первого значащего знака: «000000000M0001» даёт «M0001», «0001» даёт «1».
+    Нули после буквы — внутренние и значимые: «M0001» и «M001» это разные
+    записи, они не склеиваются.
     """
     if value is None:
         return ""
     s = str(value).strip().upper()
-    s = re.sub(r"[\s\-_.]+", "", s)
+    s = re.sub(r"[\s\-]+", "", s)
     s = re.sub(r"^0+", "", s)
     return s
 
@@ -124,16 +168,166 @@ def normalize_period(value) -> str:
 
 
 def to_float(value):
-    """Число или None, если значение не число. Никаких подстановок нулём."""
-    if value is None or value == "":
-        return None
+    """Число или None, если значение не число. Никаких подстановок нулём.
+
+    Понимает: число, «1668,3», «1 668,3» (в том числе с неразрывным пробелом),
+    «1668.3 кВт·ч» (единица измерения внутри ячейки), «1 668,30».
+    Отрицательные значения сохраняются — перерасчёт в минус бывает.
+    """
+    got, _why = parse_number(value)
+    return got
+
+
+# ------------------------------------------------- приведение вида данных ---
+#
+# В выгрузках одно и то же значение записывают по-разному: дату — датой, строкой
+# ISO, строкой с точками или словом; число — числом, текстом с запятой, с
+# пробелами между разрядами или с единицей внутри; ячейка бывает в текстовом
+# формате (@), и тогда даже число приходит строкой.
+#
+# Поэтому всё приводится в одном месте и до всяких правил. У каждого разбора два
+# результата: значение и способ, которым оно получено. Способ нужен, чтобы
+# отличить «прочитал» от «угадал»: если разбор не удался, значение None, а в
+# причине — как выглядело исходное. Правило «не смог прочитать» обязано давать
+# «требуется уточнение» с адресом ячейки, а не «данных нет».
+
+SPACES = "\u00a0\u202f\u2009 "  # обычный, неразрывный, узкий неразрывный, тонкий
+MONTH_NAMES = (
+    "январ", "феврал", "март", "апрел", "ма", "июн", "июл", "август", "сентябр",
+    "октябр", "ноябр", "декабр",
+)
+MONTH_INDEX = {
+    "янв": 1, "фев": 2, "мар": 3, "апр": 4, "мая": 5, "май": 5, "июн": 6,
+    "июл": 7, "авг": 8, "сен": 9, "окт": 10, "ноя": 11, "дек": 12,
+}
+
+
+def parse_number(value) -> Tuple[Optional[float], str]:
+    """Число из значения. Возвращает (число|None, как разобрали).
+
+    Второй элемент — человеческая пометка: «числом», «из текста», «пусто»,
+    «не разобрать: <исходное>». Она и делает разбор проверяемым.
+    """
+    if value is None:
+        return None, "пусто"
+    if isinstance(value, bool):  # bool — наследник int, но числом не является
+        return None, "не число: логическое значение"
     if isinstance(value, (int, float)):
-        return float(value)
-    s = str(value).replace(" ", "").replace(",", ".").replace("₽", "")
+        return float(value), "числом"
+    s = str(value)
+    for ch in SPACES:
+        s = s.replace(ch, "")
+    s = s.strip()
+    if not s:
+        return None, "пусто"
+    # число в начале строки: «1668.3 кВт·ч», «1668,30 ₽», «-300»
+    m = re.match(r"^(-?\d+(?:[.,]\d+)?)", s)
+    if not m:
+        return None, f"не разобрать: {str(value).strip()[:40]!r}"
     try:
-        return float(s)
+        return float(m.group(1).replace(",", ".")), "из текста"
     except ValueError:
-        return None
+        return None, f"не разобрать: {str(value).strip()[:40]!r}"
+
+
+def parse_date(value) -> Tuple[Optional[date], str]:
+    """Дата из значения. Возвращает (date|None, как разобрали).
+
+    Понимает: дату, дату со временем, «2026-03-01», «01.03.2026», «1.3.2026»,
+    «2026-03» (первое число месяца), «1 марта 2026».
+    """
+    if value is None:
+        return None, "пусто"
+    if isinstance(value, datetime):
+        return value.date(), "дата со временем"
+    if isinstance(value, date):
+        return value, "дата"
+    s = str(value)
+    for ch in SPACES:
+        s = s.replace(ch, " ")
+    s = " ".join(s.split()).lower()
+    if not s:
+        return None, "пусто"
+    m = re.match(r"^(\d{4})[-.](\d{1,2})[-.](\d{1,2})", s)                 # 2026-03-01
+    if m:
+        try:
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3))), "ГГГГ-ММ-ДД"
+        except ValueError:
+            return None, f"не разобрать дату: {s[:40]!r}"
+    m = re.match(r"^(\d{1,2})[./](\d{1,2})[./](\d{4})$", s)                # 01.03.2026
+    if m:
+        try:
+            return date(int(m.group(3)), int(m.group(2)), int(m.group(1))), "ДД.ММ.ГГГГ"
+        except ValueError:
+            return None, f"не разобрать дату: {s[:40]!r}"
+    m = re.match(r"^(\d{4})-(\d{1,2})$", s)                                # 2026-03
+    if m:
+        try:
+            return date(int(m.group(1)), int(m.group(2)), 1), "месяц"
+        except ValueError:
+            return None, f"не разобрать дату: {s[:40]!r}"
+    m = re.match(r"^(\d{1,2})\s+([а-яё]+)\s*(\d{4})?$", s)                 # 1 марта 2026
+    if m:
+        word = m.group(2)
+        for key, num in MONTH_INDEX.items():
+            if word.startswith(key):
+                year = int(m.group(3)) if m.group(3) else date.today().year
+                try:
+                    return date(year, num, int(m.group(1))), "словом"
+                except ValueError:
+                    return None, f"не разобрать дату: {s[:40]!r}"
+    return None, f"не разобрать дату: {str(value).strip()[:40]!r}"
+
+
+def parse_unit(value) -> Tuple[str, str]:
+    """Единица измерения к виду «кВт·ч». Возвращает (единица, как разобрали).
+
+    кВт (мощность) намеренно НЕ приводится к кВт·ч: это разные величины.
+    Понимает: кВт·ч, кВт*ч, кВт.ч, кВт ч, кВтч, кВт-ч, kWh, в любом регистре.
+    """
+    if value is None:
+        return "", "пусто"
+    s = str(value)
+    for ch in SPACES:
+        s = s.replace(ch, " ")
+    s = s.strip().lower().replace("ё", "е")
+    s = re.sub(r"\s+", "", s)
+    if not s:
+        return "", "пусто"
+    if s in ("квтч", "квт*ч", "квт.ч", "квт-ч", "квт·ч", "kwh"):
+        return "кВт·ч", "приведено"
+    if s == "квт":
+        return "кВт", "мощность, не приводится"
+    return str(value).strip(), "не менялось"
+
+
+def read_sheet_name(path: Path, sheet_name: Optional[str] = None) -> str:
+    """Имя листа, с которым работает агент (для адреса ячейки в причинах)."""
+    wb = load_workbook(path, data_only=True, read_only=True)
+    name = sheet_name if sheet_name and sheet_name in wb.sheetnames else wb.sheetnames[0]
+    wb.close()
+    return name
+
+
+def read_header_row(path: Path, sheet_name: Optional[str] = None,
+                    expected: Optional[list[str]] = None) -> int:
+    """Номер строки заголовков в файле (1-based), чтобы адрес ячейки был точным."""
+    wb = load_workbook(path, data_only=True, read_only=True)
+    ws = wb[sheet_name] if sheet_name and sheet_name in wb.sheetnames else wb[wb.sheetnames[0]]
+    known = set()
+    if expected:
+        for key in expected:
+            for syn in SYNONYMS.get(key, [key]):
+                known.add(norm_text(syn))
+    best_row, best_hits = 1, -1
+    for i, row in enumerate(ws.iter_rows(values_only=True), start=1):
+        if not any(row):
+            continue
+        hits = sum(1 for c in row if c is not None and norm_text(c) in known)
+        if hits > best_hits:
+            best_row, best_hits = i, hits
+    wb.close()
+    return best_row
 
 
 # ------------------------------------------------------------ чтение файлов ---
@@ -226,6 +420,9 @@ def load_norms(path: Path) -> dict[tuple[str, str], list[dict]]:
         period = normalize_period(r[cols["period"]])
         rec = {
             "norm_kwh": to_float(r[cols["norm_kwh"]]) if "norm_kwh" in cols else None,
+            # исходное значение хранится отдельно: если числа из него не вышло,
+            # причина должна назвать, что лежит в ячейке норматива
+            "norm_kwh_raw": r[cols["norm_kwh"]] if "norm_kwh" in cols else None,
             "norm_unit": r[cols["norm_unit"]] if "norm_unit" in cols else None,
             "norm_rub": to_float(r[cols["norm_rub"]]) if "norm_rub" in cols else None,
             "version": r[cols["version"]] if "version" in cols else "",
@@ -266,16 +463,57 @@ def _period_first_day(period: str) -> Optional[str]:
     return f"{m.group(1)}-{m.group(2)}-01" if m else None
 
 
-def is_partial_month(date_from, date_to) -> bool:
-    """Неполный месяц: период длится явно меньше месяца."""
-    try:
-        d1 = date_from.date() if hasattr(date_from, "date") else None
-        d2 = date_to.date() if hasattr(date_to, "date") else None
-    except AttributeError:
-        return False
-    if not d1 or not d2:
-        return False
-    return (d2 - d1).days + 1 < 25
+def is_partial_month(date_from, date_to) -> Tuple[bool, str]:
+    """Неполный месяц по БТ 144: даты периода не покрывают календарный месяц.
+
+    Берётся ровно то, что написано в требованиях: начало периода — первое число
+    месяца, конец — последнее число того же месяца. Никакого порога в днях:
+    прежние «25 дней» в документе не назывались.
+
+    Возвращает (неполный?, пояснение). Пояснение нужно, чтобы отличить «месяц
+    полный» от «даты не удалось прочитать»: раньше сбой чтения молча
+    превращался в «месяц полный».
+
+    Обе даты разбираются одним приведением (parse_date), поэтому понимаются
+    дата, дата со временем, строка ГГГГ-ММ-ДД, ДД.ММ.ГГГГ и дата словом.
+    """
+    d1, why1 = parse_date(date_from)
+    d2, why2 = parse_date(date_to)
+    if d1 is None or d2 is None:
+        # Называем только ту дату, которая не прочиталась: если одна разобралась,
+        # повторять её значение незачем — человеку нужна сломанная ячейка.
+        parts = []
+        if d1 is None:
+            parts.append("начало — "
+                         f"{unreadable_reason(date_from, 'дата, например 2026-05-01')}")
+        if d2 is None:
+            parts.append("конец — "
+                         f"{unreadable_reason(date_to, 'дата, например 2026-05-31')}")
+        return False, "даты: " + ", ".join(parts)
+    first = date(d1.year, d1.month, 1)
+    last = date(d1.year, d1.month, calendar.monthrange(d1.year, d1.month)[1])
+    if d1 == first and d2 == last:
+        return False, "период покрывает календарный месяц"
+    days = (d2 - d1).days + 1
+    return True, (f"период {d1:%d.%m}–{d2:%d.%m} не покрывает календарный месяц "
+                  f"({days} дн. из {calendar.monthrange(d1.year, d1.month)[1]})")
+
+
+def unreadable_reason(raw, expected: str) -> str:
+    """Причина для ячейки, из которой не вышло значения.
+
+    Различие «пусто» и «мусор» намеренно не делается: действие человека в обоих
+    случаях одно — вписать значение в нужном формате. Поэтому причина называет
+    две вещи: что лежит в ячейке и что там ожидается.
+
+    Пустота и пробелы описываются одинаково: для человека ячейка с одним
+    пробелом и совсем пустая — одно и то же.
+    """
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        what = "ячейка пуста"
+    else:
+        what = f"в ячейке лежит {str(raw).strip()[:40]!r}"
+    return f"{what}; ожидается {expected}"
 
 
 def check_one(r, cols, shops, norms, params, seen_keys, row_no: Optional[int] = None) -> Decision:
@@ -291,10 +529,18 @@ def check_one(r, cols, shops, norms, params, seen_keys, row_no: Optional[int] = 
     raw_shop = get("shop_id")
     shop_id = normalize_shop_id(raw_shop)
     period = normalize_period(get("period"))
-    cons = to_float(get("consumption"))
-    sum_net = to_float(get("sum_net"))
+    # Значение приводится один раз и вместе со способом разбора: если число не
+    # прочиталось, это надо назвать «не разобрать», а не объявить «данных нет».
+    cons, cons_how = parse_number(get("consumption"))
+    sum_net, sum_how = parse_number(get("sum_net"))
     unit_raw = get("unit")
-    unit = DEFAULT_PARAMS["units_convert"].get(str(unit_raw).strip(), str(unit_raw).strip())
+    unit, unit_how = parse_unit(unit_raw)
+
+    def where(field_name: str) -> str:
+        """Адрес значения в файле — чтобы человек нашёл ячейку, а не гадал."""
+        col = get_col_letter(cols[field_name]) if field_name in cols else "?"
+        return (f"файл начислений, лист «{get_sheet()}», колонка «{field_name}» "
+                f"(столбец {col}), строка {row_no if row_no is not None else '?'}")
 
     def d(status, reason, rule, action="", norm=None):
         return Decision(
@@ -307,6 +553,10 @@ def check_one(r, cols, shops, norms, params, seen_keys, row_no: Optional[int] = 
         )
 
     # П1. нет обязательных данных
+    #
+    # Отдельно различаются два случая: значения в файле НЕТ и значение ЕСТЬ, но
+    # не читается. Второй раньше объявлялся «нет потребления» — ложный диагноз,
+    # человек шёл к поставщику за цифрой, которая лежала у него в файле.
     if not shop_id:
         return d(STATUS_CHECK, "не указан ID магазина", "П1_нет_ID",
                  "уточнить ID магазина в документе поставщика")
@@ -314,42 +564,81 @@ def check_one(r, cols, shops, norms, params, seen_keys, row_no: Optional[int] = 
         return d(STATUS_CHECK, "не указан период начисления", "П1_нет_периода",
                  "уточнить период в документе поставщика")
     if cons is None:
-        return d(STATUS_CHECK, "не указано потребление", "П1_нет_потребления",
-                 "уточнить потребление в документе поставщика")
+        raw = get("consumption")
+        # Причина — короткая метка, как в таблице правил: «не указано
+        # потребление». Адрес ячейки и то, что в ней лежит, — часть
+        # реализации: человеку они нужны, но не в причине, а в действии.
+        return d(STATUS_CHECK,
+                 "не указано потребление",
+                 "П1_нет_потребления",
+                 f"вписать потребление числом: {unreadable_reason(raw, 'число, например 1402.9')}; "
+                 f"{where('consumption')}")
 
     # П2. магазин не найден в справочнике
     if shop_id not in shops:
-        return d(STATUS_CHECK, f"магазин {shop_id} не найден в справочнике", "П2_нет_магазина",
-                 "добавить магазин в справочник или исправить ID")
+        return d(STATUS_CHECK, "магазин не найден", "П2_нет_магазина",
+                 f"добавить магазин в справочник или исправить ID: искали {shop_id}")
 
-    # П3. дубль
+    # ПОРЯДОК ПРАВИЛ — ПО БИЗНЕС-ТРЕБОВАНИЯМ, строки 139–148.
+    #
+    # В БТ порядок задан явно: «Первое сработавшее условие определяет статус».
+    # Нумерация БТ и кода совпадает. Правил сверх восьми из БТ здесь нет
+    # намеренно: агент делает только то, что написано в задании. Проверки
+    # лицевого счёта, счётчика и закрытого магазина, которые делались раньше,
+    # убраны и вынесены в вопросы заказчику.
+    #
+    # БТ 3. дубль — РАНЬШЕ отсутствия норматива (БТ 6) и раньше проверки счёта.
     key = (shop_id, period, str(get("doc_number") or ""), norm_text(get("charge_type")))
     if key in seen_keys:
-        return d(STATUS_EXCL, "дубль строки: тот же магазин, период и документ", "П3_дубль",
+        return d(STATUS_EXCL,
+                 "дубль строки: тот же магазин, период, документ и тип начисления",
+                 "П3_дубль",
                  "сверить с первой строкой и убрать одну")
     seen_keys.add(key)
 
-    # П4. перерасчёт
+    # БТ 4. перерасчёт
     ctype = norm_text(get("charge_type"))
     if "перерасч" in ctype:
         return d(STATUS_EXCL, "перерасчёт за прошедший период", "П4_перерасчёт",
                  "сверить с ранее начисленным периодом вручную")
 
-    # П5. неполный месяц
-    if is_partial_month(get("date_from"), get("date_to")):
-        return d(STATUS_EXCL, "начисление за неполный месяц", "П5_неполный_месяц",
-                 "решить вручную: норматив на месяц не сопоставим с частью месяца")
+    # БТ 5. неполный месяц — по БТ 144: даты не покрывают календарный месяц
+    partial, partial_why = is_partial_month(get("date_from"), get("date_to"))
+    if partial:
+        # Причина — по таблице правил: даты периода не покрывают календарный
+        # месяц. Число дней в причину не входит: оно часть реализации, а
+        # причина должна быть сравнимой со статусом.
+        return d(STATUS_EXCL,
+                 "начисление за неполный месяц: даты периода не покрывают календарный месяц",
+                 "П5_неполный_месяц",
+                 f"решить вручную: норматив на месяц не сопоставим с частью месяца ({partial_why})")
+    if partial_why.startswith("даты:"):
+        # Раньше здесь молча считалось, что месяц полный. Это ошибка: не смогли
+        # прочитать данные — значит, данных не хватает, а не «всё в порядке».
+        return d(STATUS_CHECK, "даты не прочитаны", "П5_неполный_месяц",
+                 f"вписать даты начала и конца периода: {partial_why}")
 
-    # П6. единицы измерения
-    if unit and unit != "кВт·ч":
-        return d(STATUS_CHECK, f"единица измерения «{unit_raw}» несопоставима с нормативом (кВт·ч)", "П6_единицы",
-                 "уточнить, это потребление (кВт·ч) или мощность (кВт)")
-
-    # П7. нет норматива
+    # БТ 6. нет норматива — РАНЬШЕ проверки единиц (БТ 7).
+    #
+    # В БТ порядок такой: сначала «нет норматива», потом «единица не совпадает».
+    # Раньше в коде было наоборот, и строка 32 (дубль по магазину без норматива)
+    # получала «нет норматива» вместо «дубль».
+    # Проверка выполняется один раз: versions нужны и для отсутствия норматива,
+    # и для выбора действующей версии, поэтому читаем словарь здесь.
     versions = norms.get((shop_id, period), [])
     if not versions:
-        return d(STATUS_CHECK, "нет норматива на магазин и период", "П7_нет_норматива",
+        return d(STATUS_CHECK, "нет норматива на магазин и период", "П6_нет_норматива",
                  "запросить норматив у ответственного специалиста")
+
+    # БТ 7. единицы измерения — по документу это правило раньше выбора версии,
+    # но позже отсутствия норматива.
+    if unit and unit != "кВт·ч":
+        return d(STATUS_CHECK,
+                 f"несовпадение единиц: единица измерения {str(unit_raw).strip()!r} "
+                 f"несопоставима с нормативом (кВт·ч)",
+                 "П7_единицы",
+                 f"уточнить, это потребление (кВт·ч) или мощность (кВт); пересчёт не выполняется: {unit_how}")
+
     if len(versions) > 1:
         policy = params.get("multi_version_policy", "period_start")
         if policy == "period_start":
@@ -361,7 +650,19 @@ def check_one(r, cols, shops, norms, params, seen_keys, row_no: Optional[int] = 
             if not eligible:
                 dates = ", ".join(str(v["valid_from"]) for v in versions)
                 return d(STATUS_CHECK, f"ни одна версия норматива не действует на начало периода ({dates})",
-                         "П7_версии", "подтвердить, какая версия действует на этот период")
+                         "П6_версии", "подтвердить, какая версия действует на этот период")
+            # Решение 29.11: если подходят две версии с ОДНОЙ датой начала, выбрать
+            # не по чему — порядок строк в файле не гарантирован, а три прогона
+            # обязаны совпасть (БТ 96). Такой случай отдаём человеку.
+            top_date = str(eligible[-1]["valid_from"])[:10]
+            same_date = [v for v in eligible if str(v["valid_from"])[:10] == top_date]
+            if len(same_date) > 1:
+                marks = ", ".join(str(v.get("version") or "?") for v in same_date)
+                return d(STATUS_CHECK,
+                         f"у норматива две версии на одну дату начала ({top_date}): {marks}; "
+                         f"выбор неоднозначен",
+                         "П6_версии",
+                         "подтвердить у специалиста по нормативам, какая версия действует")
             norm = eligible[-1]
             versions_note = f"версий {len(versions)}, взята действующая на начало периода"
         elif policy == "latest":
@@ -372,13 +673,18 @@ def check_one(r, cols, shops, norms, params, seen_keys, row_no: Optional[int] = 
         else:
             dates = ", ".join(str(v["valid_from"]) for v in versions)
             return d(STATUS_CHECK, f"у норматива {len(versions)} версии ({dates}), выбор неоднозначен",
-                     "П7_версии", "подтвердить, какая версия действует на этот период")
+                     "П6_версии", "подтвердить, какая версия действует на этот период")
     else:
         norm = versions[0]
         versions_note = ""
     if norm["norm_kwh"] is None:
-        return d(STATUS_CHECK, "в нормативе не указано потребление", "П7_норматив_пуст",
-                 "дополнить норматив")
+        # Запись норматива есть, но значение в ней не заполнено. Для человека
+        # это тот же случай, что и отсутствие записи: норматива нет, считать
+        # не с чем. Требования называют одно условие — «нет норматива на
+        # магазин и период», — и второго, «норматив есть, но пустой», не
+        # задают; поэтому и правило одно.
+        return d(STATUS_CHECK, "нет норматива на магазин и период", "П6_нет_норматива",
+                 "запросить норматив у ответственного специалиста")
 
     # П8. сравнение с нормативом
     dev_kwh = cons - norm["norm_kwh"]
@@ -390,25 +696,11 @@ def check_one(r, cols, shops, norms, params, seen_keys, row_no: Optional[int] = 
         dev_rub_pct = dev_rub / float(norm["norm_rub"])
 
     thr = params["threshold_pct"]
-    # на самой границе порога решение принимает человек: код не должен решать за него
-    border = params.get("border_band_pct", 0.5) / 100
+    # БТ 148: «Превышение, если отклонение по кВт·ч или по сумме больше порога
+    # (по умолчанию 10%); иначе "В норме"». Полосы вокруг порога в тексте нет, поэтому
+    # ровно порог превышением НЕ считается — решает простое сравнение.
     over_kwh = dev_kwh_pct is not None and dev_kwh_pct > thr
     over_rub = dev_rub_pct is not None and dev_rub_pct > thr
-    on_border = (dev_kwh_pct is not None and thr <= dev_kwh_pct <= thr + border) or \
-                (dev_rub_pct is not None and thr <= dev_rub_pct <= thr + border)
-    if on_border:
-        dec_border = Decision(
-            row_no=row_no, shop_id=shop_id, period=period, consumption=cons, sum_net=sum_net,
-            norm_kwh=norm["norm_kwh"], norm_rub=norm["norm_rub"], version=str(norm["version"] or ""),
-            dev_kwh=dev_kwh, dev_kwh_pct=dev_kwh_pct, dev_rub=dev_rub, dev_rub_pct=dev_rub_pct,
-            status=STATUS_CHECK,
-            reason=(f"отклонение на границе порога: потребление {dev_kwh_pct*100:.1f}%, "
-                    f"сумма {(dev_rub_pct*100 if dev_rub_pct is not None else float('nan')):.1f}% "
-                    f"при пороге {thr*100:.0f}%"),
-            rule="П8_граница_порога",
-            action="подтвердить у руководителя направления, считать ли это превышением",
-        )
-        return dec_border
 
     dec = Decision(
         row_no=row_no, shop_id=shop_id, period=period, consumption=cons, sum_net=sum_net,
@@ -443,10 +735,25 @@ def check_one(r, cols, shops, norms, params, seen_keys, row_no: Optional[int] = 
             dec.reason = (f"потребление {cons:g} кВт·ч при нормативе {norm['norm_kwh']:g} кВт·ч "
                           f"({dev_kwh_pct*100:+.1f}%), в пределах порога {thr*100:.0f}%")
         dec.rule = "П9_в_норме"
+
     return dec
 
 
 # ---------------------------------------------------------------- запись ---
+
+
+def _r2(value):
+    """Округлить до двух знаков для записи в файл. None остаётся None.
+
+    Нужно, чтобы в отчёте не было компьютерных хвостов вида 144.2799999999997.
+    На расчёт не влияет: вызывается только при формировании листа.
+    """
+    if value is None:
+        return None
+    try:
+        return round(float(value), 2)
+    except (TypeError, ValueError):
+        return value
 
 
 def write_report(out_path: Path, decisions: list[Decision]) -> None:
@@ -460,11 +767,17 @@ def write_report(out_path: Path, decisions: list[Decision]) -> None:
         "Статус", "Обоснование",
     ])
     for d in decisions:
+        # Округляем ТОЛЬКО при записи в файл. Решение о превышении принято выше
+        # по полным числам: если округлять до сравнения с порогом, строка на
+        # границе 10% может уехать в другую сторону. Здесь же мы просто не
+        # показываем заказчику компьютерный хвост вида 144.2799999999997,
+        # который получается из двоичного представления дробных чисел.
         ws1.append([
-            d.shop_id, d.period, d.consumption, d.sum_net, d.norm_kwh, d.norm_rub, d.version,
-            d.dev_kwh,
+            d.shop_id, d.period, _r2(d.consumption), _r2(d.sum_net),
+            _r2(d.norm_kwh), _r2(d.norm_rub), d.version,
+            _r2(d.dev_kwh),
             None if d.dev_kwh_pct is None else round(d.dev_kwh_pct * 100, 2),
-            d.dev_rub,
+            _r2(d.dev_rub),
             None if d.dev_rub_pct is None else round(d.dev_rub_pct * 100, 2),
             d.status, d.reason,
         ])
@@ -487,7 +800,7 @@ def write_report(out_path: Path, decisions: list[Decision]) -> None:
 def run(charges: Path, norms: Path, shops: Path, out: Path, params_path: Optional[Path]) -> dict:
     params = dict(DEFAULT_PARAMS)
     if params_path and params_path.exists():
-        params.update(json.loads(params_path.read_text(encoding="utf-8")))
+        params.update(json.loads(params_path.read_text(encoding="utf-8-sig")))
 
     shops_map = load_shops(shops)
     norms_map = load_norms(norms)
@@ -497,11 +810,21 @@ def run(charges: Path, norms: Path, shops: Path, out: Path, params_path: Optiona
     if missing:
         raise ValueError(f"в файле начислений не найдены колонки: {missing}")
 
+    # Имя листа и номер строки заголовков — чтобы в причине можно было указать
+    # адрес ячейки в самом файле, а не номер строки в списке данных.
+    _CURRENT_SHEET.clear()
+    _CURRENT_SHEET.append(read_sheet_name(charges))
+    header_row = read_header_row(charges, expected=list(SYNONYMS))
+
     seen: set = set()
-    decisions = [
-        check_one(r, cols, shops_map, norms_map, params, seen, row_no=i + 1)
-        for i, r in enumerate(r for r in rows if any(r))
-    ]
+    decisions = []
+    file_row = header_row
+    for r in rows:
+        if not any(r):
+            continue
+        file_row += 1
+        decisions.append(
+            check_one(r, cols, shops_map, norms_map, params, seen, row_no=file_row))
     write_report(out, decisions)
 
     counts = {s: sum(1 for d in decisions if d.status == s)

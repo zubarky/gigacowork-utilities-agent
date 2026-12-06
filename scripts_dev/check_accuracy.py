@@ -31,7 +31,10 @@ def main() -> None:
     et.close()
 
     jh, jrows = jr[0], [r for r in jr[1:] if any(r)]
-    eh, erows = erows[0], [r for r in erows[1:] if any(r)]
+    # В эталоне после строк данных идёт блок пояснений к отдельным случаям: те же
+    # случаи, но без ожидаемого статуса и правила. Признак строки данных — целое
+    # число в колонке «Строка»; без фильтра пояснения портят знаменатель.
+    eh, erows = erows[0], [r for r in erows[1:] if any(r) and isinstance(r[0], int)]
 
     i_rule, i_status = jh.index("Правило"), jh.index("Статус")
     e_status, e_rule = eh.index("Ожидаемый статус"), eh.index("Ожидаемое правило")

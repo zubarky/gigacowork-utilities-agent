@@ -1,18 +1,4 @@
 {
   "threshold_pct": 0.1,
-  "compare_vat": "excluding",
-  "partial_month_days": 25,
-  "dedupe_keys": [
-    "shop_id",
-    "period",
-    "doc_number"
-  ],
-  "units_convert": {
-    "kWh": "кВт·ч",
-    "кВт*ч": "кВт·ч",
-    "кВт-ч": "кВт·ч"
-  },
-  "note": "кВт (мощность) намеренно не приводится к кВт·ч (энергии): это разные величины",
-  "border_band_pct": 0.5,
   "multi_version_policy": "period_start"
 }
