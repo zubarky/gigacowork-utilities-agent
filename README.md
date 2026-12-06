@@ -17,8 +17,6 @@
 | `system_prompt.txt` | системный промпт агента |
 | `УСТАНОВКА.md` | как установить и запустить |
 | `data/` | синтетический набор: три выгрузки и эталон |
-| `data_awkward/` | те же данные, испорченные так, как бывает у заказчика: переставленные колонки, лишние, чужое имя листа |
-| `out/` | три контрольных прогона и лог одного из них |
 | `QUESTIONS.md` | вопросы заказчику: 10 мест, где правило неоднозначно |
 | `release/` | то, что сдаётся: архивы агента и данных, PDF с описанием результата |
 
@@ -30,7 +28,7 @@ python skill_giga_utilities/scripts/check_charges.py \
     --charges data/charges.xlsx \
     --norms data/norms.xlsx \
     --shops data/shops.xlsx \
-    --out out/result.xlsx \
+    --out result.xlsx \
     --params skill_giga_utilities/references/rules.json
 ```
 
@@ -48,7 +46,7 @@ python skill_giga_utilities/scripts/check_charges.py \
 
 ```
 python skill_giga_utilities/scripts/compare_etalon.py \
-    --result out/result.xlsx --etalon data/etalon.xlsx
+    --result result.xlsx --etalon data/etalon.xlsx
 ```
 
 Ожидаемый вывод: `статус совпал: 35/35 (100.0%)`, `правило совпало: 35/35`.
@@ -73,7 +71,9 @@ python skill_giga_utilities/scripts/compare_etalon.py \
 
 Колонки во входных файлах ищутся **по заголовкам**, а не по номеру: заказчик
 проверяет агента на своих выгрузках, где порядок колонок и имя листа другие.
-Наборы в `data_awkward/` проверяют именно это.
+Проверено на двух наборах, испорченных так, как это бывает у заказчика: с
+переставленными и лишними колонками, с другим именем листа и пустыми строками
+над таблицей. Результат тот же — 35 строк, три прогона совпадают.
 
 ## Требования к окружению
 
