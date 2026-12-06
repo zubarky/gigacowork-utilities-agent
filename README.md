@@ -11,26 +11,33 @@
 
 ## Что в репозитории
 
-| Где | Что |
-|---|---|
-| `skill_giga_utilities/` | навык: `SKILL.md`, скрипты, `references/rules.json` |
-| `system_prompt.txt` | системный промпт агента |
-| `УСТАНОВКА.md` | как установить и запустить |
-| `data/` | синтетический набор: три выгрузки и эталон |
-| `release/` | то, что сдаётся: архивы агента и данных, PDF с описанием результата |
+Ровно то, что задание просит сдать:
 
-Вопросы заказчику — в PDF: это часть I описания результата.
+| Файл | Что внутри |
+|---|---|
+| `ГИГА_АГЕНТ.zip` | навык `skill_giga_utilities` (SKILL.md, скрипты, `references/rules.json`), системный промпт, инструкция по установке |
+| `ГИГА_ДАННЫЕ.zip` | три файла Excel с тестовыми данными, эталон и генератор |
+| `PDF_агент_GigaCowork.pdf` | вопросы заказчику, алгоритм сверки, принятые допущения, описание данных и эталона, прогоны и метрики, что доработали бы дальше, инструмент и модель, лог прогона |
+
+## Как посмотреть
+
+1. Скачайте `ГИГА_АГЕНТ.zip` и распакуйте — внутри навык, промпт и инструкция
+   `УСТАНОВКА.md`.
+2. Скачайте `ГИГА_ДАННЫЕ.zip` и распакуйте рядом — внутри данные и генератор.
+3. Откройте `PDF_агент_GigaCowork.pdf` — там описан результат.
 
 ## Быстрый запуск
 
+Распакуйте оба архива в одну папку, затем:
+
 ```
 pip install openpyxl
-python skill_giga_utilities/scripts/check_charges.py \
-    --charges data/charges.xlsx \
-    --norms data/norms.xlsx \
-    --shops data/shops.xlsx \
+python ГИГА_АГЕНТ/skill_giga_utilities/scripts/check_charges.py \
+    --charges ГИГА_ДАННЫЕ/data/charges.xlsx \
+    --norms ГИГА_ДАННЫЕ/data/norms.xlsx \
+    --shops ГИГА_ДАННЫЕ/data/shops.xlsx \
     --out result.xlsx \
-    --params skill_giga_utilities/references/rules.json
+    --params ГИГА_АГЕНТ/skill_giga_utilities/references/rules.json
 ```
 
 Ожидаемый вывод:
@@ -46,8 +53,8 @@ python skill_giga_utilities/scripts/check_charges.py \
 Сверка результата с эталоном:
 
 ```
-python skill_giga_utilities/scripts/compare_etalon.py \
-    --result result.xlsx --etalon data/etalon.xlsx
+python ГИГА_АГЕНТ/skill_giga_utilities/scripts/compare_etalon.py \
+    --result result.xlsx --etalon ГИГА_ДАННЫЕ/data/etalon.xlsx
 ```
 
 Ожидаемый вывод: `статус совпал: 35/35 (100.0%)`, `правило совпало: 35/35`.
@@ -67,7 +74,7 @@ python skill_giga_utilities/scripts/compare_etalon.py \
 ## Как устроено решение
 
 Строка начислений проходит правила по порядку, и первое сработавшее определяет
-статус. Правила и порядок описаны в `release/PDF_агент_GigaCowork.pdf` — вместе
+статус. Правила и порядок описаны в `PDF_агент_GigaCowork.pdf` — вместе
 с деревом решений, допущениями и вопросами заказчику.
 
 Колонки во входных файлах ищутся **по заголовкам**, а не по номеру: заказчик
